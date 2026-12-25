@@ -1,0 +1,1 @@
+# ActiveRecord-Query-Patterns
