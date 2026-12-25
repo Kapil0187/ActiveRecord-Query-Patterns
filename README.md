@@ -1,4 +1,4 @@
-# ActiveRecord Query Patterns — Mid-to-Senior Rails Interview Drills
+# ActiveRecord Query Patterns
 
 A personal revision repository covering **16 high-frequency ActiveRecord query patterns** tested in mid-to-senior Ruby on Rails interviews, focused on performance, memory safety, concurrency, and PostgreSQL optimization.
 
