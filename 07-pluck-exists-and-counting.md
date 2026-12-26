@@ -1,26 +1,35 @@
-# 07 — `pluck`, `exists?`, and Counting Strategies (Drills 13–14)
+## Drill 13: Pessimistic Locking (`with_lock`)
 
-Focus: Avoiding unnecessary ActiveRecord object creation and RAM spikes when fetching raw values, checking existence, or counting large associations.
+### 1. Models & Associations
+- `Wallet` (`id, user_id, balance_cents, updated_at`)
 
----
+### 2. The Simple Analogy: Bathroom Lock vs. Version Stamp
+- **Pessimistic locking (`with_lock`):** Locking the door before you step in. The second person has to wait outside until you finish and unlock it.
+- **Optimistic locking (`lock_version`):** Two editors open Google Doc `v1`. The first saves `v2`. When the second tries to save `v1`, the system rejects it (`StaleObjectError`) because the version changed.
 
-## Drill 13: `select` vs. `pluck` vs. `ids` & Subquery `.from`
+### 3. The Question / Scenario
+Two concurrent requests try to withdraw `$50` (`5000` cents) from the same `Wallet` containing `$60` (`6000` cents). Write production-safe ActiveRecord code using `with_lock` to prevent a negative balance (double-spend). State the exact SQL run by `with_lock`, and compare pessimistic vs. optimistic locking.
 
-### The Problem
-Given `Order (id, user_id, total_cents, status, created_at)`:
-1. Fetch a **plain Ruby Array of all unique `user_id`s** from `'paid'` orders without instantiating `Order` objects in RAM.
-2. Explain the difference between `Order.select(:id)`, `Order.pluck(:id)`, and `Order.ids`.
-3. Explain why `.where("total_cents_with_tax > 1000")` fails on an alias created in `.select("*, total_cents * 1.1 AS total_cents_with_tax")`, and how to fix it.
+### 4. Production-Ready Answer
+    wallet = Wallet.find(wallet_id)
 
-### Production-Ready Code
-```ruby
-# 1. Plain Ruby Array of unique user_ids (0 Order objects created)
-Order.where(status: "paid").distinct.pluck(:user_id)
-# SQL: SELECT DISTINCT "orders"."user_id" FROM "orders" WHERE "orders"."status" = 'paid'
+    wallet.with_lock do
+      raise "Insufficient balance" if wallet.balance_cents < withdraw_cents
 
-# 2. Filtering on a computed SELECT alias — Option A (repeat expression in WHERE)
-Order.where("total_cents * 1.1 > ?", 1000)
+      wallet.update!(balance_cents: wallet.balance_cents - withdraw_cents)
+    end
 
-# 2. Filtering on a computed SELECT alias — Option B (wrap in subquery with .from)
-subquery = Order.select("orders.*, (total_cents * 1.1) AS total_cents_with_tax")
-Order.from(subquery, :orders).where("total_cents_with_tax > ?", 1000)
+Generated SQL:
+
+    BEGIN;
+    SELECT "wallets".* FROM "wallets" WHERE "wallets"."id" = 1 LIMIT 1 FOR UPDATE;
+    UPDATE "wallets" SET "balance_cents" = 1000, "updated_at" = '2026-12-27 ...' WHERE "wallets"."id" = 1;
+    COMMIT;
+
+### 5. Common Traps & Rules
+* **`SELECT ... FOR UPDATE` blocks other writers, not plain reads:** In PostgreSQL, regular `SELECT` queries can still read the last committed snapshot; only other `UPDATE`/`DELETE`/`FOR UPDATE` queries wait for the lock to release.
+* **Use `update!` inside `with_lock`:** Ensures validation errors raise and trigger a transaction `ROLLBACK` instead of silently returning `false`.
+* **Check `>=` (or `<`):** Guarding with `balance_cents < withdraw_cents` allows withdrawing the exact remaining balance (`5000` from `5000`).
+* **Pessimistic vs. Optimistic:**
+  * **Pessimistic (`with_lock`):** Best for high-contention financial/inventory writes (`SELECT ... FOR UPDATE`).
+  * **Optimistic (`lock_version`):** Adds an integer `lock_version` column; no DB lock is held, and conflicting updates raise `ActiveRecord::StaleObjectError`.
