@@ -91,3 +91,71 @@ Other useful Ruby ranges in `.where`:
 * **Forgetting `.group("users.id")`:** PostgreSQL requires non-aggregated selected columns to be covered by `GROUP BY`.
 * **Two dots vs. three dots:** `1000..5000` is inclusive (`BETWEEN 1000 AND 5000`); `1000...5000` is exclusive (`>= 1000 AND < 5000`).
 * **Parameterized queries:** Use `having("COUNT(orders.id) >= ?", 3)` rather than string interpolation.
+
+## Drill 3: `left_joins` + Conditional Aggregation
+
+### 1. Models & Associations
+- `User` (`id, name, email`): `has_many :orders`
+- `Order` (`id, user_id, total_cents, status, created_at`): `belongs_to :user`
+
+### 2. The Simple Analogy: Taking Attendance for Everyone
+- **`joins` (`INNER JOIN`):** Only calls out students who handed in their homework—everyone else is erased from the list.
+- **`left_joins` (`LEFT OUTER JOIN`):** Keeps **every** student on the attendance sheet. Students with 0 paid orders still appear, with `0` (or `NULL` for child columns).
+
+### 3. The Question / Scenario
+Fetch **every `User` record** (including users with **0** orders or **0** paid orders) along with a column called `paid_orders_count` counting only their orders where `status = 'paid'`. Also explain the bug caused by putting `.where(orders: { status: "paid" })` directly onto `.left_joins(:orders)`.
+
+### 4. Production-Ready Answer
+    User.left_joins(:orders)
+        .select(
+          "users.*, COUNT(orders.id) FILTER (WHERE orders.status = 'paid') AS paid_orders_count"
+        )
+        .group("users.id")
+
+Generated SQL:
+
+    SELECT users.*,
+           COUNT(orders.id) FILTER (WHERE orders.status = 'paid') AS paid_orders_count
+    FROM "users"
+    LEFT OUTER JOIN "orders" ON "orders"."user_id" = "users"."id"
+    GROUP BY "users"."id";
+
+### 5. Common Traps & Rules
+* **Accidentally turning `LEFT JOIN` into `INNER JOIN`:** Putting `.where(orders: { status: "paid" })` on a `left_joins` query filters out every user whose `orders.status` is `NULL` (0 orders), silently dropping them.
+* **Use `FILTER (WHERE ...)` or `CASE WHEN`:** Keep the condition inside the aggregate (`COUNT(orders.id) FILTER (WHERE ...)` in PostgreSQL, or `COUNT(CASE WHEN orders.status = 'paid' THEN 1 END)` for standard SQL) so unmatched parent rows stay with a count of `0`.
+* **`COUNT(orders.id)` vs. `COUNT(*)`:** `COUNT(*)` counts the `NULL`-padded row from a `LEFT JOIN` as `1`. Always count the child's primary key (`COUNT(orders.id)`) so 0-order users return `0`, not `1`.
+* **Forgetting `.group("users.id")`:** PostgreSQL requires non-aggregated selected columns to be covered by `GROUP BY`.
+
+## Drill 4: `has_many :through`
+
+### 1. Models & Associations
+- `User` (`id, email, name`): `has_many :memberships`, `has_many :roles, through: :memberships`
+- `Membership` (`id, user_id, role_id, active, assigned_at`): `belongs_to :user`, `belongs_to :role`
+- `Role` (`id, name`): `has_many :memberships`, `has_many :users, through: :memberships`
+
+### 2. The Simple Analogy: The Bridge Table
+When `User` and `Role` have a many-to-many relationship, the `Membership` join model acts as a **bridge** between them (`User` → `Membership` → `Role`). Because the bridge is its own real model, you can stamp metadata on it (like `active` or `assigned_at`).
+
+### 3. The Question / Scenario
+Fetch all **unique `User` records** who have an **active** membership (`memberships.active = true`) with the role name **`'admin'`**. Also explain why `has_many :through` is preferred over `has_and_belongs_to_many` (`HABTM`) in production Rails apps.
+
+### 4. Production-Ready Answer
+    User.joins(:roles)
+        .where(memberships: { active: true }, roles: { name: "admin" })
+        .distinct
+
+Generated SQL:
+
+    SELECT DISTINCT "users".*
+    FROM "users"
+    INNER JOIN "memberships" ON "memberships"."user_id" = "users"."id"
+    INNER JOIN "roles" ON "roles"."id" = "memberships"."role_id"
+    WHERE "memberships"."active" = TRUE
+      AND "roles"."name" = 'admin';
+
+### 5. Common Traps & Rules
+* **`joins(:roles)` joins the join table too:** Because `roles` is defined `through: :memberships`, ActiveRecord automatically joins `memberships`, allowing you to filter on `memberships: { active: true }` directly.
+* **Use `.distinct`:** Prevents duplicate `User` rows when a user matches multiple join records.
+* **`has_many :through` vs. `HABTM`:**
+  * `has_many :through` uses a real join model (`Membership`), so you can add extra columns (`active`, `assigned_at`), validations, callbacks, scopes, and query the join model directly.
+  * `has_and_belongs_to_many` (`HABTM`) has no join model—it only connects a bare join table with two foreign keys (`roles_users`), making it painful to evolve later.
